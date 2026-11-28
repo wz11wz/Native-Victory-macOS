@@ -170,7 +170,7 @@ pub struct Queue(
     /// through this event (and encoders within one through a fence), counted by `.3`.
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    pub(crate) std::cell::Cell<u64>,
+    pub(crate) std::sync::atomic::AtomicU64,
 );
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
@@ -405,7 +405,7 @@ impl Queue {
     /// The value the queue's order event has reached and the number of command buffers encoded
     /// with it: equal when every one of them has finished (0 and 0 when the host does not order).
     pub fn order_state(&self) -> (u64, u64) {
-        (self.2.signaledValue(), self.3.get())
+        (self.2.signaledValue(), self.3.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -648,7 +648,7 @@ impl ComputeBackend for Metal {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::sync::atomic::AtomicU64::new(0)))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {

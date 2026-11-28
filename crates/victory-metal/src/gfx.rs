@@ -1536,8 +1536,9 @@ impl GraphicsBackend for Metal {
         let mut label = String::new();
         if self.trace_fails {
             label = format!(
-                "q{:x} #{} t={:.3} waits={} signals={} passes={}",
+                "q{:x} @{:?} #{} t={:.3} waits={} signals={} passes={}",
                 Retained::as_ptr(&queue.0) as *const u8 as usize,
+                std::thread::current().id(),
                 serial,
                 crate::metal::since_start(),
                 work.waits.len(),
@@ -1556,12 +1557,17 @@ impl GraphicsBackend for Metal {
         // command buffer starts after the previous one finished, and each encoder after the one
         // before.
         let set_on_queue = queue.1.get();
-        if set_on_queue {
-            let n = queue.3.get();
-            queue.3.set(n + 1);
-            if n > 0 {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
-            }
+        // Atomic: the title may call ExecuteCommandLists on one queue from several threads, and a
+        // lost increment here made two command buffers share an order slot (they would run
+        // concurrently, which the residency ordering exists to prevent), while the re-read at the
+        // tail signalled a slot some later submission was waiting on.
+        let order_n = if set_on_queue {
+            queue.3.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        };
+        if set_on_queue && order_n > 0 {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), order_n);
         }
         // Each piece command buffer gets its own `MTLFence` for intra-piece encoder ordering
         // (#404): inter-piece ordering already goes through `piece_event` (`MTLSharedEvent`),
@@ -1615,6 +1621,19 @@ impl GraphicsBackend for Metal {
             None
         };
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        // The residency-order wait is not in the label's `waits` count, so a queue wedged behind
+        // one command buffer that never reports shows as a run of `waits=0` hangs (#404). Name it
+        // at the next submission on that queue: signaled below encoded means someone in flight.
+        if self.trace_fails && set_on_queue {
+            let (sig, enc) = (queue.2.signaledValue(), queue.3.load(std::sync::atomic::Ordering::Relaxed));
+            // Async pipelining keeps a bounded lag; only a queue whose order event stops moving
+            // while work keeps being added is wedged (#404).
+            if enc - sig > 64 {
+                tracing::warn!(
+                    "metal: queue {queue_id:x} wedged: order event {sig} of {enc} encoded command buffers reported (everything after waits on the first missing one)"
+                );
+            }
+        }
         let mut first = 0;
         for (n, pass) in work.passes.iter().enumerate() {
             let order = piece_order
@@ -1685,7 +1704,10 @@ impl GraphicsBackend for Metal {
                         }
                         let mut tail_events = Vec::with_capacity(work.signals.len() + 1);
                         if set_on_queue {
-                            tail_events.push((queue.2.clone(), queue.3.get()));
+                            // Refund this submission's own order slot, not whatever the counter
+                            // has reached meanwhile: raising a later slot would let another
+                            // queue's waiters start before this submission's passes ran.
+                            tail_events.push((queue.2.clone(), order_n + 1));
                         }
                         for (f, v) in work.signals {
                             if let Ok(pairs) = f.encode_signal(&self.dev, *v) {
@@ -1708,7 +1730,7 @@ impl GraphicsBackend for Metal {
             }
         }
         if set_on_queue {
-            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), order_n + 1);
         }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
         // fence above orders each encoder after the one before), before this command buffer's
@@ -1721,7 +1743,7 @@ impl GraphicsBackend for Metal {
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
-            events.push((queue.2.clone(), queue.3.get()));
+            events.push((queue.2.clone(), order_n + 1));
         }
         for (f, v) in work.signals {
             match f.encode_signal(&self.dev, *v) {
@@ -1744,6 +1766,7 @@ impl GraphicsBackend for Metal {
         self.trace_commit(serial, queue_id, &label);
         if let Some((s, l, enc)) = &tinfo {
             IN_FLIGHT.lock().unwrap().insert(*s, (std::time::Instant::now(), format!("{l} | {enc}")));
+            CB_STATUS.lock().unwrap().insert(*s, CbHandle(cb.retain()));
             GATED.lock().unwrap().insert(*s, std::mem::take(&mut *self.trace_args.borrow_mut()));
         }
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
@@ -1872,6 +1895,7 @@ impl Metal {
         let trace = self.trace_fails;
         let tinfo = tinfo.map(|(d, args)| {
             IN_FLIGHT.lock().unwrap().insert(serial, (std::time::Instant::now(), d.clone()));
+            CB_STATUS.lock().unwrap().insert(serial, CbHandle(cb.retain()));
             GATED.lock().unwrap().insert(serial, args);
             d
         });
@@ -2166,7 +2190,7 @@ impl Owed {
     pub(crate) fn new(queue: &Queue, work: &PassSubmission<'_, Metal>, set_on_queue: bool) -> Owed {
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
-            events.push((queue.2.clone(), queue.3.get()));
+            events.push((queue.2.clone(), queue.3.load(std::sync::atomic::Ordering::Relaxed)));
         }
         events.extend(work.signals.iter().map(|(f, v)| (f.0.clone(), *v)));
         Owed::of(events, work.passes, work.signals.len())
@@ -2342,6 +2366,7 @@ fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
 fn landed(serial: u64, queue: usize, failed: bool) {
     flights().retain(|f| f.serial != serial);
+    CB_STATUS.lock().unwrap().remove(&serial);
     if failed {
         let now = std::time::Instant::now();
         let mut failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2578,6 +2603,14 @@ std::thread_local! {
 /// Tracing: command buffers committed and not yet completed, by serial: when, and what they carry.
 static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::Instant, String)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Retained in-flight command buffers, by serial, for progress dumps: a buffer stuck at
+/// Enqueued/Committed is waiting (an event that never came), one at Started is running and
+/// stuck in a kernel. `MTLCommandBuffer` is documented thread-safe for status reads.
+struct CbHandle(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
+unsafe impl Send for CbHandle {}
+unsafe impl Sync for CbHandle {}
+static CB_STATUS: std::sync::Mutex<std::collections::BTreeMap<u64, CbHandle>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Tracing: the gate buffers of a command buffer's indirect dispatches and draws (pipeline name or
 /// the draw's place in its pass, contents address, words), by serial. The command buffer keeps
 /// the buffers alive while it is in flight.
@@ -2639,7 +2672,13 @@ pub fn report_in_flight() -> usize {
         if REPORTED.lock().unwrap().insert(s)
             && FLIGHT_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100
         {
-            tracing::warn!("metal: command buffer in flight for {secs:.1}s: {d}{}", gated_args(s, false));
+            let status = CB_STATUS
+                .lock()
+                .unwrap()
+                .get(&s)
+                .map(|h| format!(" status={:?}", h.0.status()))
+                .unwrap_or_default();
+            tracing::warn!("metal: command buffer in flight for {secs:.1}s:{status} {d}{}", gated_args(s, false));
         }
     }
     count
@@ -4118,7 +4157,7 @@ mod owed_tests {
         let (s5, s7, s9) = ([(&fence, 5)], [(&fence, 7)], [(&fence, 9)]);
         let sub = |signals| PassSubmission { waits: &[], passes: &passes, signals };
         // The recovery a submission signalling the fence to 7 would owe, built as `submit_passes` does.
-        q.3.set(3);
+        q.3.store(3, std::sync::atomic::Ordering::Relaxed);
         let owed = Owed::new(&q, &sub(&s7), true);
         owed.recover();
         // SAFETY: bounds as above.
@@ -4479,12 +4518,12 @@ mod owed_tests {
         unsafe { std::ptr::write_bytes(region.ptr, 0, 16) };
         let q = m.create_queue().unwrap();
         q.1.set(true);
-        q.3.set(1);
+        q.3.store(1, std::sync::atomic::Ordering::Relaxed);
         let fence = m.create_fence(0).unwrap();
         let cb = m.new_command_buffer(&q).unwrap();
         let owed = m.commit_piece(&q, &cb, Owed::of(vec![], &[], 0), 1, None);
         let pairs = fence.encode_signal(&m.dev, 9).unwrap();
-        let mut events = vec![(q.2.clone(), q.3.get())];
+        let mut events = vec![(q.2.clone(), q.3.load(std::sync::atomic::Ordering::Relaxed))];
         events.extend(pairs);
         owed.attach_refund_and_events(
             vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x77 }],

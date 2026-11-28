@@ -28,6 +28,8 @@ mod scaled_vertex_tests;
 mod shader_tests;
 #[path = "split_wave_tests.rs"]
 mod split_wave_tests;
+#[path = "suspect_tests.rs"]
+mod suspect_tests;
 #[path = "stale_tests.rs"]
 mod stale_tests;
 #[path = "state_tests.rs"]
