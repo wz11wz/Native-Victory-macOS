@@ -2385,7 +2385,7 @@ fn landed(serial: u64, queue: usize, failed: bool) {
 /// fatal watchdog).
 const LOST_BEHIND_A_FAILURE: std::time::Duration = std::time::Duration::from_millis(500);
 const LOST_WITH_A_FAILURE: std::time::Duration = std::time::Duration::from_secs(3);
-const LOST_ANYWAY: std::time::Duration = std::time::Duration::from_secs(15);
+const LOST_ANYWAY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Pays what lost command buffers owe (fence signals, the order event, value writes) from the CPU
 /// and returns how many were lost. The host calls it periodically and after GPU failures.
