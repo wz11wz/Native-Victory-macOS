@@ -67,3 +67,20 @@ MetalFXUpscale {
 2. Pass 变体 + scaler 生命周期 + encode（gfx.rs / metalfx.rs）
 3. 合成端到端测试
 4. 游戏级验证（依赖 #404 存活窗口）
+
+## 已确认的接入点（代码走读）
+
+- 标题命令列表对象 → 记录结构：`glue::with_list(list_obj, |t, list| ...)`
+  （glue.rs:260）——`list` 是 `MetalList = TitleList<Metal>`（native/title.rs:49）。
+  `TitleList{ list: NativeList<Metal>, done: Vec<(NativeList, Vec<Wait>)> }`，
+  `segments()` 切分（wait 切段）→ submit 逐段 encode。
+- `NativeList`（native/list.rs:1492）记录 `Cmd<Metal>`；submit 端把 Cmd 折叠成
+  `Pass::{Compute,Render,Blit,ClearColorRects}`（gfx.rs submit_passes）。
+- ffxDispatch 的接入：hle 的 `metalfx_dispatch` 解析 `DispatchUpscale` 后调
+  `glue::with_list(dispatch.list.cast(), |t, tl| tl.list.metalfx_upscale(...))`
+  推 `Cmd::MetalFXUpscale`；submit 端把连续的折叠成 `Pass::MetalFX`，
+  在 encode 处用 per-context 的 `MTLFXTemporalScaler.encode(to: cb)`。
+- Cmd 变体的纹理携带：`Cmd::Draw` 已带解析后的 targets（B::Texture 层）——
+  MetalFXUpscale 同样在记录时解析（resource 层路径），不用泛型逃生舱。
+- scaler 生命周期：victory-metal/src/metalfx.rs 挂 `MTLFXTemporalScaler` 缓存
+  （key = METALFX_CONTEXTS handle）；reset/jitter/纹理重赋值按 dispatch 参数。
